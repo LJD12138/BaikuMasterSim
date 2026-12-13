@@ -47,7 +47,7 @@ def pack_overview_v1(d) -> bytes:
     return struct.pack(
         '<BBHhhhBBBBBBf',
         u8(d.bms_state), u8(d.para_work_state), u16(d.bat_volt), i16(d.bat_curr),
-        i16(d.bat_curr), i16(int(d.bat_volt * d.bat_curr / 10000)),
+        i16(d.bat_curr), i16(int(d.bat_volt * d.bat_curr / 1000)),
         u8(d.chg_mos_state), u8(d.dsg_mos_state), u8(d.limit_curr_on),
         u8(d.chg_perm), u8(d.dsg_perm), u8(d.soc),
         float(d.full_cap_ah * 10),

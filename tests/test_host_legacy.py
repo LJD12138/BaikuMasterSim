@@ -219,9 +219,14 @@ class TestHostV11(HostLegacyBase):
         p = self.one(0x0D).payload
         self.assertEqual(int.from_bytes(p[24:30], 'little'), 0)
 
-    def test_bus_volt_zero(self):
+    def test_bus_volt_zero_and_chg_pwr_offsets(self):
+        self.eng.device.mppt_chg_pwr_set = 600
+        self.eng.device.dcac_chg_pwr_set = 1200
         p = self.one(0x13).payload
-        self.assertEqual(int.from_bytes(p[19:23], 'little'), 0)
+        # 01_Host分册_V1.1 §9：偏移 8~11（0-based 7..10）为充电功率设置，偏移 24~27（0-based 23..26）为电池电压极值(固定0)
+        self.assertEqual(int.from_bytes(p[7:9], 'little'), 600)
+        self.assertEqual(int.from_bytes(p[9:11], 'little'), 1200)
+        self.assertEqual(int.from_bytes(p[23:27], 'little'), 0)
 
     def test_sys_set_host_upgrade_enters_boot(self):
         f = self.one(0x88, bytes([0x01]) + (0xAAAAAAAA).to_bytes(4, 'little'))

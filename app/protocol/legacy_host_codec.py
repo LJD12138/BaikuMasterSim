@@ -201,16 +201,16 @@ def pack_system_v1(d) -> bytes:
 
 
 def pack_system_v11(d) -> bytes:
-    """41B（31B + 10B），母线极值固定 0"""
+    """41B（31B + 10B），01_Host分册_V1.1 §9：充电功率设置位于偏移 8~11，母线极值固定 0"""
     in_pwr, out_pwr, _ = d.get_net_power()
     body = struct.pack(
-        '<BHBHB' + 'HHH' + 'hhh' + 'HHHHHH',
+        '<BHBHB' + 'HH' + 'HHH' + 'hhh' + 'HHHH',
         u8(d.sys_state), u16(d.sys_err_code), u8(d.perm_byte), u16(d.init_finish),
         u8(d.sys_power_type),
+        u16(d.mppt_chg_pwr_set), u16(d.dcac_chg_pwr_set),
         u16(0), u16(1800), u16(0),
         i16(d.sys_temp_max), i16(d.sys_temp_min), i16(d.sys_temp_board),
         u16(0), u16(0), u16(out_pwr), u16(in_pwr),
-        u16(d.mppt_chg_pwr_set), u16(d.dcac_chg_pwr_set),
     )
     return body + pack_task_debug(1, 4)
 

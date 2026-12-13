@@ -132,11 +132,18 @@ class BmsHandler:
         if cmd == 0x82:
             return self._on_mem_write(p, sn)
 
-        if cmd in (0x84, 0x86):
-            return self._on_print(cmd, p, sn)
+        if cmd == 0x84:
+            if len(p) != 4:
+                return [(0x85, bytes([0xFF]), sn)]
+            d.print_mask_app = int.from_bytes(p, 'little')
+            return [(0x85, bytes([CommonOpResult.OK]), sn)]
+        if cmd == 0x86:
+            return [(0x87, int(d.print_mask_app).to_bytes(4, 'little'), sn)]
 
         if cmd == 0x88:
             return self._on_sys_set(p, sn)
+        if cmd == 0x8A:
+            return self.log.unlock(p, sn=sn)
 
         if cmd == 0x8A:
             return self.log.unlock(p, sn=sn)
@@ -239,14 +246,18 @@ class BmsHandler:
                 return []
             return [(0x1E, bc.pack_afe_regs(d), sn)]
         if cmd == 0x40:
+            if self.external:
+                if len(p) != 2:
+                    return []
+                pwr = int.from_bytes(p, 'little')
+                if pwr > CHG_PWR_LIMIT_EXTERNAL:
+                    return []
+                d.mppt_chg_pwr_set = pwr
+                return [(0x41, bl.pack_chg_pwr_ext(pwr), sn)]
             if len(p) != 3 or p[0] != 0x00:
                 return []
             pwr = int.from_bytes(p[1:3], 'little')
-            if self.external and pwr > CHG_PWR_LIMIT_EXTERNAL:
-                return []
             d.mppt_chg_pwr_set = pwr
-            if self.external:
-                return [(0x41, bl.pack_chg_pwr_ext(pwr), sn)]
             return [(0x41, bl.pack_chg_pwr_int(0x00, pwr), sn)]
         if cmd == 0x44:
             if p[:1] == b'\x00' and len(p) == 1:
@@ -257,10 +268,17 @@ class BmsHandler:
             return []
         if cmd in (0x80, 0x82):
             return self._mem_v2(cmd, p, sn)
-        if cmd in (0x84, 0x86):
-            return self._on_print(cmd, p, sn)
+        if cmd == 0x84:
+            if len(p) != 4:
+                return [(0x85, bytes([0xFF]), sn)]
+            d.print_mask_app = int.from_bytes(p, 'little')
+            return [(0x85, bytes([CommonOpResult.OK]), sn)]
+        if cmd == 0x86:
+            return [(0x87, int(d.print_mask_app).to_bytes(4, 'little'), sn)]
         if cmd == 0x88:
             return self._on_sys_set(p, sn)
+        if cmd == 0x8A:
+            return self.log.unlock(p, sn=sn)
         if cmd == 0x90:
             return []
         if cmd == 0xB0:
@@ -350,9 +368,9 @@ class BmsHandler:
                 return []
             return [(0x1E, bc.pack_afe_regs(d, v1_bal_be=True), sn)]
         if cmd == 0x40:
-            if len(p) != 3 or p[0] != 0x00:
+            if len(p) != 2:
                 return []
-            pwr = int.from_bytes(p[1:3], 'little')
+            pwr = int.from_bytes(p, 'little')
             if pwr > CHG_PWR_LIMIT_EXTERNAL:
                 return []
             d.mppt_chg_pwr_set = pwr
@@ -367,10 +385,17 @@ class BmsHandler:
             return [(0x8B, bl.pack_afe_mem_param_v1(d), sn)]
         if cmd == 0x8C:
             return [(0x8D, bl.pack_bms_prot_v1(d), sn)]
-        if cmd in (0x84, 0x86):
-            return self._on_print(cmd, p, sn)
+        if cmd == 0x84:
+            if len(p) != 4:
+                return [(0x85, bytes([0xFF]), sn)]
+            d.print_mask_app = int.from_bytes(p, 'little')
+            return [(0x85, bytes([CommonOpResult.OK]), sn)]
+        if cmd == 0x86:
+            return [(0x87, int(d.print_mask_app).to_bytes(4, 'little'), sn)]
         if cmd == 0x88:
             return self._on_sys_set(p, sn)
+        if cmd == 0x8A:
+            return self.log.unlock(p, sn=sn)
         if cmd == 0xB0:
             if not self.external or len(p) != 1:
                 return []

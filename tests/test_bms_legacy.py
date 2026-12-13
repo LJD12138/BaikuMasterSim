@@ -62,9 +62,14 @@ class TestBmsV2(BmsLegacyBase):
         self.assertEqual(int.from_bytes(p[8:10], 'little', signed=True), expect)
 
     def test_chg_pwr_ext_2byte(self):
-        f = self.one(0x40, b'\x00' + (800).to_bytes(2, 'little'))
-        self.assertEqual((f.cmd, len(f.payload)), (0x41, 2))
-        self.assertEqual(self.req(0x40, b'\x00' + (1601).to_bytes(2, 'little')), [])
+        f = self.one(0x40, (800).to_bytes(2, 'little'))
+        self.assertEqual((f.cmd, f.payload), (0x41, (800).to_bytes(2, 'little')))
+        self.assertEqual(self.req(0x40, (1601).to_bytes(2, 'little')), [])
+        self.assertEqual(self.req(0x40, b'\x00' + (800).to_bytes(2, 'little')), [])
+
+    def test_0x8a_log_unlock(self):
+        f = self.one(0x8A, b'\x5A')
+        self.assertEqual((f.cmd, f.payload), (0x8B, b'\x00'))
 
     def test_cali_2byte(self):
         f = self.one(0x44, b'\x00')
@@ -153,9 +158,23 @@ class TestBmsV1(BmsLegacyBase):
         self.assertEqual(self.req(0x82, bytes(191)), [])
 
     def test_chg_pwr_2byte_and_limit(self):
-        f = self.one(0x40, b'\x00' + (1000).to_bytes(2, 'little'))
-        self.assertEqual((f.cmd, len(f.payload)), (0x41, 2))
-        self.assertEqual(self.req(0x40, b'\x00' + (1601).to_bytes(2, 'little')), [])
+        f = self.one(0x40, (1000).to_bytes(2, 'little'))
+        self.assertEqual((f.cmd, f.payload), (0x41, (1000).to_bytes(2, 'little')))
+        self.assertEqual(self.req(0x40, (1601).to_bytes(2, 'little')), [])
+        self.assertEqual(self.req(0x40, b'\x00' + (1000).to_bytes(2, 'little')), [])
+
+    def test_print_4byte_without_target(self):
+        f = self.one(0x84, (0x1F).to_bytes(4, 'little'))
+        self.assertEqual((f.cmd, f.payload), (0x85, b'\x00'))
+        self.assertEqual(self.eng.device.print_mask_app, 0x1F)
+        f = self.one(0x86, b'\x00')
+        self.assertEqual((f.cmd, f.payload), (0x87, (0x1F).to_bytes(4, 'little')))
+        self.assertEqual(self.one(0x84, b'\x00\x01\x02').payload, b'\xFF')
+
+    def test_overview_power_unit_0w1(self):
+        p = self.one(0x07).payload
+        expect = int(self.eng.device.bat_volt * self.eng.device.bat_curr / 1000)
+        self.assertEqual(int.from_bytes(p[8:10], 'little', signed=True), expect)
 
     def test_cali_2byte(self):
         f = self.one(0x44, b'\x00')

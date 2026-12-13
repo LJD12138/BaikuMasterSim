@@ -42,7 +42,13 @@ class TestLengths(MpptBase):
         return frames[0]
 
     def test_overview_20(self):
-        self.assertEqual(len(self.one(0x07).payload), 20)
+        p = self.one(0x07).payload
+        self.assertEqual(len(p), 20)
+        # 06_MPPT分册_V1 §3：0.01W（低功率精确编码，高功率按 int16 钳位）
+        self.eng.device.bat_volt = 2500
+        self.eng.device.bat_curr = 500
+        p_low = self.one(0x07).payload
+        self.assertEqual(int.from_bytes(p_low[8:10], 'little', signed=True), 12500)
 
     def test_battery_64(self):
         self.assertEqual(len(self.one(0x09).payload), 64)

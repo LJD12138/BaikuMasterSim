@@ -40,7 +40,8 @@ def pack_overview(d) -> bytes:
     return struct.pack(
         '<BBHhhhBBBBBBHH',
         u8(d.mppt_state), u8(d.work_state), u16(d.bat_volt), i16(d.bat_curr),
-        i16(d.bat_curr), i16(int(d.bat_volt * d.bat_curr / 10000)),
+        # 06_MPPT分册_V1 §3 标注系统功率单位 0.01W（int16 超 ±327.67W 时由 i16 钳位）
+        i16(d.bat_curr), i16(int(d.bat_volt * d.bat_curr / 100)),
         u8(d.chg_mos_state), u8(d.dsg_mos_state), u8(d.limit_curr_on),
         u8(d.chg_perm), u8(d.dsg_perm), u8(d.soc),
         u16(remain_ah * 10), u16(int(d.full_cap_ah * 10)),
