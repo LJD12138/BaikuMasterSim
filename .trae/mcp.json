@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "baiku-sim": {
+      "command": "python",
+      "args": [
+        "E:\\2-User_Projects\\8-BaikuMasterSim\\BaikuMasterSim\\main.py",
+        "--mcp"
+      ],
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUNBUFFERED": "1"
+      }
+    }
+  }
+}

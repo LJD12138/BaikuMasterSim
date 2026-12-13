@@ -1,541 +1,479 @@
 # -*- coding: utf-8 -*-
 """
-engine.py - 百酷仿真通信调度引擎 (严格对应 V2.0 报文规格)
+engine.py - 仿真调度引擎
+
+职责：帧收发、Profile 路由、异步主动推送队列、日志回调与统计。
+被动应答走 process_incoming_bytes()，主动帧（日志流 / OTA 重催 / 健康快照）
+由 poll_async_packets() 输出，串口线程与测试套件共用同一入口。
 """
 
-import time
+from __future__ import annotations
+
 import struct
 import threading
-from typing import Callable, Optional, Dict, Any
+import time
+from typing import Callable, Dict, List, Optional
 
-from ..protocol.codec import BaikuFrame, BaikuStreamDecoder, ADDR_MASTER, ADDR_HOST
-from ..protocol.models import (
-    CMD_CTRL_SWITCH_REQ, CMD_CTRL_SWITCH_ACK,
-    CMD_GET_OVERVIEW_REQ, CMD_GET_OVERVIEW_ACK,
-    CMD_GET_BMS_REQ, CMD_GET_BMS_ACK,
-    CMD_GET_DCAC_REQ, CMD_GET_DCAC_ACK,
-    CMD_GET_MPPT_REQ, CMD_GET_MPPT_ACK,
-    CMD_GET_USB_REQ, CMD_GET_USB_ACK,
-    CMD_GET_DC_REQ, CMD_GET_DC_ACK,
-    CMD_GET_SYS_REQ, CMD_GET_SYS_ACK,
-    CMD_SET_CHG_PWR_REQ, CMD_SET_CHG_PWR_ACK,
-    CMD_SET_CALI_REQ, CMD_SET_CALI_ACK,
-    CMD_GET_MEM_REQ, CMD_GET_MEM_ACK,
-    CMD_WRITE_MEM_REQ, CMD_WRITE_MEM_ACK,
-    CMD_SET_PRINT_REQ, CMD_SET_PRINT_ACK,
-    CMD_GET_PRINT_REQ, CMD_GET_PRINT_ACK,
-    CMD_SYS_SET_REQ, CMD_SYS_SET_ACK,
-    CMD_SET_OTA_PROTO_REQ, CMD_SET_OTA_PROTO_ACK,
-    CMD_OTA_NAK_START, CMD_OTA_DATA, CMD_OTA_ACK_NEXT,
-    CMD_OTA_EOT, CMD_OTA_CANCEL,
-    DEV_STATE_WORK, DEV_STATE_OTA,
-    pack_overview_payload, pack_bms_payload, pack_dcac_payload,
-    pack_mppt_payload, pack_usb_payload, pack_dc_payload,
-    pack_system_payload, pack_switch_ack, pack_set_pwr_ack,
-    pack_cali_ack, pack_mem_ack, pack_write_mem_ack,
-    pack_set_print_ack, pack_get_print_ack, pack_sys_set_ack,
-    pack_ota_proto_ack, pack_ota_flow_ack
-)
+from ..protocol.codec import BaikuFrame, BaikuStreamDecoder, RawBytesPacket
+from ..protocol.common import DevState, InOutState
 from .device import VirtualDeviceState
+from .health_manager import HealthManager
+from .log_manager import LogManager
+from .mem_store import MemStore
+from .ota_manager import OtaManager
+from .profile import DEVICE_BMS, DEVICE_HOST, DEVICE_MPPT, DeviceProfile, build_profile
+from .bms_advanced import BalanceManager, CalibManager
+from .sox_manager import SoxManager
+from .handlers.bms_handler import BmsHandler
+from .handlers.host_handler import HostHandler
+from .handlers.mppt_handler import MpptHandler
 
 CMD_NAME_MAP = {
-    CMD_CTRL_SWITCH_REQ: "0x01 开关控制下发",
-    CMD_CTRL_SWITCH_ACK: "0x02 开关执行应答",
-    CMD_GET_OVERVIEW_REQ: "0x07 获取运行概览",
-    CMD_GET_OVERVIEW_ACK: "0x08 运行概览应答",
-    CMD_GET_BMS_REQ: "0x09 获取BMS参数",
-    CMD_GET_BMS_ACK: "0x0A BMS参数应答",
-    CMD_GET_DCAC_REQ: "0x0B 获取DCAC参数",
-    CMD_GET_DCAC_ACK: "0x0C DCAC参数应答",
-    CMD_GET_MPPT_REQ: "0x0D 获取MPPT参数",
-    CMD_GET_MPPT_ACK: "0x0E MPPT参数应答",
-    CMD_GET_USB_REQ: "0x0F 获取USB参数",
-    CMD_GET_USB_ACK: "0x10 USB参数应答",
-    CMD_GET_DC_REQ: "0x11 获取DC 12V参数",
-    CMD_GET_DC_ACK: "0x12 DC 12V参数应答",
-    CMD_GET_SYS_REQ: "0x13 获取系统详细参数",
-    CMD_GET_SYS_ACK: "0x14 系统详细参数应答",
-    CMD_SET_CHG_PWR_REQ: "0x40 设置充电功率",
-    CMD_SET_CHG_PWR_ACK: "0x41 设置充电功率应答",
-    CMD_SET_CALI_REQ: "0x44 电流校准触发",
-    CMD_SET_CALI_ACK: "0x45 电流校准应答",
-    CMD_GET_MEM_REQ: "0x80 读取记忆参数(版本)",
-    CMD_GET_MEM_ACK: "0x81 读取记忆参数应答",
-    CMD_WRITE_MEM_REQ: "0x82 写入记忆参数",
-    CMD_WRITE_MEM_ACK: "0x83 写入记忆参数应答",
-    CMD_SET_PRINT_REQ: "0x84 设置打印掩码",
-    CMD_SET_PRINT_ACK: "0x85 设置打印掩码应答",
-    CMD_GET_PRINT_REQ: "0x86 获取打印掩码",
-    CMD_GET_PRINT_ACK: "0x87 获取打印掩码应答",
-    CMD_SYS_SET_REQ: "0x88 系统设置/OTA触发",
-    CMD_SYS_SET_ACK: "0x89 系统设置应答",
-    CMD_SET_OTA_PROTO_REQ: "0xC2 设置升级协议",
-    CMD_SET_OTA_PROTO_ACK: "0xC3 设置协议应答",
-    CMD_OTA_NAK_START: "0xC4 请求重发/开始",
-    CMD_OTA_DATA: "0xC5 下发固件包",
-    CMD_OTA_ACK_NEXT: "0xC6 请求下一包ACK",
-    CMD_OTA_EOT: "0xC7 固件发送完成",
-    CMD_OTA_CANCEL: "0xC8 固件升级取消",
+    0x00: '0x00 心跳', 0x01: '0x01 开关控制', 0x02: '0x02 开关应答',
+    0x03: '0x03 获取模块状态', 0x04: '0x04 模块状态应答',
+    0x05: '0x05 更新时间', 0x06: '0x06 更新时间应答',
+    0x07: '0x07 获取运行概览', 0x08: '0x08 运行概览应答',
+    0x09: '0x09 获取BMS参数', 0x0A: '0x0A BMS参数应答',
+    0x0B: '0x0B 获取DCAC参数', 0x0C: '0x0C DCAC参数应答',
+    0x0D: '0x0D 获取MPPT参数', 0x0E: '0x0E MPPT参数应答',
+    0x0F: '0x0F 获取USB参数', 0x10: '0x10 USB参数应答',
+    0x11: '0x11 获取DC参数', 0x12: '0x12 DC参数应答',
+    0x13: '0x13 获取System参数', 0x14: '0x14 System参数应答',
+    0x17: '0x17 获取并机任务', 0x18: '0x18 并机任务应答',
+    0x19: '0x19 获取并机接收记录', 0x1A: '0x1A 并机接收记录应答',
+    0x1B: '0x1B 获取AFE任务', 0x1C: '0x1C AFE任务应答',
+    0x1D: '0x1D 获取AFE采集参数', 0x1E: '0x1E AFE采集参数应答',
+    0x40: '0x40 设置充电功率', 0x41: '0x41 充电功率应答',
+    0x44: '0x44 系统校准', 0x45: '0x45 校准应答',
+    0x80: '0x80 读取记忆参数', 0x81: '0x81 读取记忆参数应答',
+    0x82: '0x82 写入记忆参数', 0x83: '0x83 写入记忆参数应答',
+    0x84: '0x84 设置Print掩码', 0x85: '0x85 设置Print掩码应答',
+    0x86: '0x86 读取Print掩码', 0x87: '0x87 读取Print掩码应答',
+    0x88: '0x88 系统设置/升级入口', 0x89: '0x89 系统设置应答',
+    0x8A: '0x8A 解锁运行日志', 0x8B: '0x8B 解锁运行日志应答',
+    0x8C: '0x8C 读取电池保护参数', 0x8D: '0x8D 电池保护参数应答',
+    0xB0: '0xB0 获取测试参数', 0xB1: '0xB1 测试参数应答',
+    0xB2: '0xB2 错误日志文本流', 0xB4: '0xB4 批量读取运行日志',
+    0xB5: '0xB5 运行日志记录', 0xB6: '0xB6 读取指定槽日志',
+    0xB7: '0xB7 指定槽日志应答', 0xB8: '0xB8 重置运行日志',
+    0xB9: '0xB9 重置运行日志应答',
+    0xC0: '0xC0 Host升级通知', 0xC1: '0xC1 升级通知应答',
+    0xC2: '0xC2 设置升级协议', 0xC3: '0xC3 升级协议应答',
+    0xC4: '0xC4 请求开始/重发', 0xC5: '0xC5 升级数据包',
+    0xC6: '0xC6 请求下一包', 0xC7: '0xC7 固件发送完成',
+    0xC8: '0xC8 取消升级', 0xC9: '0xC9 BMS升级进度',
+    0xD0: '0xD0 SOX调试流控制', 0xD1: '0xD1 SOX流控制应答',
+    0xD2: '0xD2 HPPC标定控制', 0xD3: '0xD3 HPPC标定应答',
+    0xD4: '0xD4 系统健康监控', 0xD5: '0xD5 健康监控应答',
+    0xD6: '0xD6 电芯均衡调试', 0xD7: '0xD7 均衡调试应答',
+    0xD8: '0xD8 SOX主动遥测', 0xEE: '0xEE 调试绘图上报',
 }
 
+DEV_STATE_CN = {0: '丢失', 1: '初始化', 2: '关闭中', 3: '关闭', 4: '错误',
+                5: '启动中', 6: '工作', 7: '升级模式', 8: '工程模式'}
+IO_STATE_CN = {0: '关闭中', 1: '关闭', 2: '保护', 3: '错误', 4: '启动中', 5: '工作'}
+
+
 class BaikuSimulatorEngine:
-    def __init__(self, device: Optional[VirtualDeviceState] = None):
+    def __init__(self, profile: Optional[DeviceProfile] = None,
+                 device: Optional[VirtualDeviceState] = None):
         self.device = device or VirtualDeviceState()
-        self.decoder = BaikuStreamDecoder(target_addr=ADDR_MASTER)
-        
-        # 回调: log_callback(direction, raw_hex, cmd_name, summary)
+        self.profile = profile or DeviceProfile()
         self.log_callback: Optional[Callable[[str, str, str, str], None]] = None
         self.cmd_stats: Dict[int, int] = {}
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
+        self.handler = None
+        self._build()
 
-    def process_incoming_bytes(self, data: bytes) -> list[bytes]:
-        frames = self.decoder.feed(data)
-        out_raw_packets = []
+    # ------------------------------------------------------------------
+    def _build(self):
+        self.decoder = BaikuStreamDecoder(accepted_addrs=set(self.profile.rx_addrs))
+        tag = {'v1': '1', 'v1.1': '1.1', 'v2': '2', 'v2.1': '2.1', 'v3': '3'}[self.profile.version]
+        sw_ver = f'{self.profile.model}_Ver_{tag}'
+        hw_ver = f'{self.profile.model}_HW_1_0'
+        if self.profile.device == DEVICE_HOST:
+            self.device.main_sw_ver = sw_ver
+            self.device.main_hw_ver = hw_ver
+        elif self.profile.device == DEVICE_BMS:
+            self.device.bms_sw_ver = sw_ver
+            self.device.bms_hw_ver = hw_ver
+        else:
+            self.device.mppt_sw_ver = sw_ver
+        self.mem = MemStore(self.device, self.profile)
+        self.bms_mem = MemStore(self.device, build_profile(DEVICE_BMS, 'v3'))
+        self.ota = OtaManager(self.device, self.profile)
+        self.log = LogManager(self.device, self.profile)
+        self.health = HealthManager(self.device, self.profile)
+        self.sox = SoxManager(self.device, self.profile)
+        self.calib = CalibManager(self.device, self.profile, sox=self.sox)
+        self.balance = BalanceManager(self.device, self.profile, calib=self.calib)
+        self.handler = None
+        if self.profile.device == DEVICE_HOST:
+            self.handler = HostHandler(self.device, self.profile, self.mem,
+                                       self.ota, self.log, self.health, self.bms_mem)
+        elif self.profile.device == DEVICE_BMS and self.profile.version in ('v1', 'v2', 'v3'):
+            self.handler = BmsHandler(self.device, self.profile, self.mem, self.ota,
+                                      self.log, self.health, self.sox, self.calib,
+                                      self.balance)
+        elif self.profile.device == DEVICE_MPPT and self.profile.version == 'v1':
+            self.handler = MpptHandler(self.device, self.profile, ota=self.ota)
 
-        for req_frame in frames:
-            with self.lock:
-                self.cmd_stats[req_frame.cmd] = self.cmd_stats.get(req_frame.cmd, 0) + 1
+    def set_profile(self, profile: DeviceProfile):
+        with self.lock:
+            self.profile = profile
+            self.device.sys_state = DevState.WORK
+            self._build()
+        self._log('SYS', '', 'Profile 切换', profile.describe())
 
-            raw_rx_hex = req_frame.encode().hex(' ').upper()
-            cmd_name = CMD_NAME_MAP.get(req_frame.cmd, f"0x{req_frame.cmd:02X} 未知指令")
+    @property
+    def supported(self) -> bool:
+        return self.handler is not None
 
-            self.device.tick()
+    # ------------------------------------------------------------------
+    def process_incoming_bytes(self, data: bytes) -> List[bytes]:
+        out: List[bytes] = []
+        logs: List[tuple] = []
+        with self.lock:
+            for req in self.decoder.feed(data):
+                self.cmd_stats[req.cmd] = self.cmd_stats.get(req.cmd, 0) + 1
+                self.device.tick()
+                logs.append(('RX', req.encode().hex(' ').upper(),
+                             CMD_NAME_MAP.get(req.cmd, f'0x{req.cmd:02X} 未知指令'),
+                             self._summarize_req(req)))
 
-            resp_frame = self._handle_frame(req_frame)
-            if resp_frame:
-                resp_bytes = resp_frame.encode()
-                out_raw_packets.append(resp_bytes)
+                if self.handler is None:
+                    continue
+                for reply in self.handler.handle(req):
+                    pkts, entry = self._emit(reply, direction='TX')
+                    out.extend(pkts)
+                    logs.append(entry)
+        for entry in logs:
+            self._log(*entry)
+        return out
 
-                raw_tx_hex = resp_bytes.hex(' ').upper()
-                resp_name = CMD_NAME_MAP.get(resp_frame.cmd, f"0x{resp_frame.cmd:02X} 应答")
+    def poll_async_packets(self, now: Optional[float] = None) -> List[bytes]:
+        now = time.monotonic() if now is None else now
+        out: List[bytes] = []
+        logs: List[tuple] = []
+        with self.lock:
+            if self.handler is None:
+                return []
+            for reply in self.handler.poll(now):
+                pkts, entry = self._emit(reply, direction='PUSH')
+                out.extend(pkts)
+                logs.append(entry)
+        for entry in logs:
+            self._log(*entry)
+        return out
 
-                if self.log_callback:
-                    summary_rx = self._summarize_req(req_frame)
-                    summary_tx = self._summarize_resp(resp_frame)
-                    self.log_callback("RX", raw_rx_hex, cmd_name, summary_rx)
-                    self.log_callback("TX", raw_tx_hex, resp_name, summary_tx)
-            else:
-                if self.log_callback:
-                    self.log_callback("RX", raw_rx_hex, cmd_name, "单向指令")
+    def _emit(self, reply, direction: str = 'TX'):
+        if isinstance(reply, RawBytesPacket):
+            entry = ('PUSH', reply.data.hex(' ').upper(), '0xB2 错误日志', '原始文本流')
+            return [reply.encode()], entry
+        cmd, payload, sn = reply
+        addr = self.profile.ota_addr if 0xC0 <= cmd <= 0xC9 else self.profile.tx_addr
+        frame = BaikuFrame(addr=addr, cmd=cmd, sn=sn, payload=payload)
+        raw = frame.encode()
+        entry = (direction, raw.hex(' ').upper(),
+                 CMD_NAME_MAP.get(cmd, f'0x{cmd:02X} 应答'),
+                 self._summarize_resp(cmd, payload, sn))
+        return [raw], entry
 
-        return out_raw_packets
+    def _log(self, direction: str, raw_hex: str, name: str, summary: str):
+        if self.log_callback:
+            self.log_callback(direction, raw_hex, name, summary)
 
-    def _handle_frame(self, req: BaikuFrame) -> Optional[BaikuFrame]:
-        cmd = req.cmd
-        p = req.payload
-        sn = req.sn
+    # ------------------------------------------------------------------
+    def inject_fault(self, fault_type: str, enable: bool = True):
+        with self.lock:
+            self.device.inject_fault(fault_type, enable)
 
-        # 1. 运行概览 (0x07 -> 0x08, 14B)
-        if cmd == CMD_GET_OVERVIEW_REQ:
-            payload = pack_overview_payload(
-                sys_state=self.device.sys_state,
-                bat_volt=self.device.bat_volt,
-                bat_curr=self.device.bat_curr,
-                chg_perm=self.device.chg_perm,
-                dsg_perm=self.device.dsg_perm,
-                usb_state=self.device.usb_state,
-                led_state=self.device.led_state,
-                dcac_dis_state=self.device.dcac_dischg_state,
-                dc_state=self.device.dc_state,
-                dcac_chg_state=self.device.dcac_chg_state,
-                mppt_state=self.device.mppt_state,
-                soc=self.device.soc
-            )
-            return BaikuFrame(addr=ADDR_HOST, cmd=CMD_GET_OVERVIEW_ACK, sn=sn, payload=payload)
+    def set_health_alarm(self, mask: int):
+        with self.lock:
+            self.health.inject_alarm(mask)
 
-        # 2. 开关控制 (0x01 -> 0x02, 2B)
-        elif cmd == CMD_CTRL_SWITCH_REQ:
-            obj = p[0] if len(p) >= 1 else 0
-            act = p[1] if len(p) >= 2 else 0
-            res_state = self.device.handle_switch_command(obj, act)
-            return BaikuFrame(addr=ADDR_HOST, cmd=CMD_CTRL_SWITCH_ACK, sn=sn, payload=pack_switch_ack(obj, res_state))
+    # ------------------------------------------------------------------
+    def _summarize_req(self, f: BaikuFrame) -> str:
+        p, cmd = f.payload, f.cmd
+        try:
+            if cmd == 0x01 and len(p) >= 2:
+                return f'对象 0x{p[0]:02X} → {"开" if p[1] else "关"}'
+            if cmd == 0x03 and len(p) >= 2:
+                return f'偏移 {p[0]}，长度 {p[1]}'
+            if cmd == 0x09 and p:
+                if self.profile.device == DEVICE_MPPT:
+                    return '电池遥测 64B'
+                if self.profile.device == DEVICE_BMS:
+                    if self.profile.version == 'v1':
+                        return 'V1 BMS 66B'
+                    if self.profile.version == 'v2':
+                        return 'V2 BMS 65B'
+                    return 'V1 65B' if p[0] == 0x00 else 'V2 56B'
+                if self.profile.version == 'v1':
+                    return 'V1 BMS 140B'
+                if self.profile.version == 'v1.1':
+                    return 'V1.1 BMS 57B'
+                return '单包 65B' if p[0] == 0x01 else '主从 165B'
+            if cmd == 0x40 and len(p) >= 3:
+                return f'对象 {"MPPT" if p[0] == 0 else "DCAC"} → {int.from_bytes(p[1:3], "little")} W'
+            if cmd == 0x44 and p:
+                return f'校准对象 0x{p[0]:02X}'
+            if cmd == 0x80 and self.profile.device == DEVICE_MPPT:
+                return '读取版本与初始化信息'
+            if cmd == 0x8C:
+                return '读取电池保护记忆参数'
+            if cmd == 0x40 and self.profile.device == DEVICE_MPPT and len(p) >= 2:
+                return f'设置充电功率 {int.from_bytes(p[:2], "little")} W'
+            if cmd in (0x80, 0x82) and len(p) >= 3:
+                return f'模块 0x{p[0]:02X} 对象 0x{p[1]:02X} 项目 0x{p[2]:02X}（{len(p) - 3}B 数据）'
+            if cmd == 0x84 and len(p) >= 5:
+                return f'区 {p[0]} → 掩码 0x{int.from_bytes(p[1:5], "little"):08X}'
+            if cmd == 0x88 and len(p) >= 5:
+                return f'对象 0x{p[0]:02X} 指令 0x{int.from_bytes(p[1:5], "little"):08X}'
+            if cmd == 0xB4 and len(p) >= 2:
+                return f'条数 {int.from_bytes(p[:2], "little")}'
+            if cmd == 0xB6 and len(p) >= 2:
+                return f'槽号 {int.from_bytes(p[:2], "little")}'
+            if cmd == 0xC2 and len(p) >= 3:
+                return f'协议 {p[0]}，总包数 {int.from_bytes(p[1:3], "little")}'
+            if cmd == 0xC5:
+                return f'SN={f.sn}，数据 {len(p)} B'
+            if cmd == 0xD4 and p:
+                return f'子命令 0x{p[0]:02X}'
+        except Exception:
+            pass
+        return f'载荷 {len(p)} B'
 
-        # 3. BMS 详情 (0x09 -> 0x0A, 65B)
-        elif cmd == CMD_GET_BMS_REQ:
-            payload = pack_bms_payload(
-                dev_state=self.device.sys_state,
-                err_code_u64=0,
-                work_state=2 if self.device.bat_curr > 0 else (1 if self.device.bat_curr < 0 else 0),
-                perm=self.device.chg_perm | (self.device.dsg_perm << 1),
-                auto_off_cnt=1800,
-                auto_off_time=3600,
-                max_temp=self.device.bat_temp_max,
-                min_temp=self.device.bat_temp_min,
-                total_soc=self.device.soc,
-                total_curr=self.device.bat_curr,
-                chg_full_min=self.device.chg_full_min,
-                dsg_empty_min=self.device.dsg_empty_min,
-                max_chg_pwr=self.device.mppt_chg_pwr_set,
-                max_dsg_pwr=2200,
-                online_num=1,
-                master_num=1,
-                state_u16=0x0600,
-                host_soc=self.device.soc,
-                host_volt=self.device.bat_volt,
-                host_curr=self.device.bat_curr,
-                host_calc_cap=1000,
-                cycle_cnt=self.device.cycle_cnt,
-                host_tmax=self.device.bat_temp_max,
-                host_tmin=self.device.bat_temp_min,
-                board_tmax=self.device.sys_temp_board,
-                host_err_u32=0
-            )
-            return BaikuFrame(addr=ADDR_HOST, cmd=CMD_GET_BMS_ACK, sn=sn, payload=payload)
+    def _summarize_resp(self, cmd: int, p: bytes, sn: int = 0) -> str:
+        try:
+            if self.profile.device == DEVICE_BMS:
+                text = self._summarize_bms(cmd, p)
+                if text:
+                    return text
+            if self.profile.device == DEVICE_MPPT:
+                text = self._summarize_mppt(cmd, p)
+                if text:
+                    return text
+            if cmd == 0x08 and len(p) == 14:
+                _, v, i, chg, dsg, usb, led, dis, dc, chg_st, mppt, soc = struct.unpack('<BHhBBBBBBBBB', p)
+                return (f'{v / 100:.2f}V {i / 100:+.2f}A SOC={soc}% 许可充/放={chg}/{dsg} | '
+                        f'逆变放={IO_STATE_CN.get(dis, dis)} 逆变充={IO_STATE_CN.get(chg_st, chg_st)} '
+                        f'光伏={DEV_STATE_CN.get(mppt, mppt)}')
+            if cmd == 0x0A and len(p) == 140:
+                _, work, err, _, _, tmax, tmin = struct.unpack('<BBIIIhh', p[:18])
+                soc = int.from_bytes(p[20:22], 'little')
+                return (f'V1 BMS 工作={work} SOC={soc}% 温度={tmin}~{tmax}℃ '
+                        f'错误=0x{err:08X} 长度=140B')
+            if cmd == 0x0A and len(p) == 57:
+                work, perm = p[5], p[6]
+                soc = int.from_bytes(p[15:17], 'little')
+                curr = int.from_bytes(p[17:19], 'little', signed=True)
+                return f'V1.1 BMS 工作={work} 许可=0x{perm:02X} SOC={soc}% 总流={curr / 100:+.2f}A'
+            if cmd == 0x0A and len(p) in (65, 165):
+                dev, err64, work, perm, _, _, tmax, tmin = struct.unpack('<BQBBHHhh', p[:19])
+                soc, curr = struct.unpack('<Hh', p[19:23])
+                return (f'BMS={DEV_STATE_CN.get(dev, dev)} SOC={soc}% 总流={curr / 100:+.2f}A '
+                        f'温度={tmin}~{tmax}℃ 错误=0x{err64:016X} 长度={len(p)}B')
+            if cmd == 0x0C and len(p) == 67:
+                div = 100.0 if self.profile.version == 'v1.1' else 10.0
+                in_v, in_i, in_p = struct.unpack('<HHH', p[15:21])
+                out_v, out_i, out_p = struct.unpack('<HHH', p[25:31])
+                return (f'AC入 {in_v / 10:.1f}V/{in_i / div:.2f}A/{in_p}W | '
+                        f'AC出 {out_v / 10:.1f}V/{out_i / div:.2f}A/{out_p}W')
+            if cmd == 0x0C and len(p) == 64:
+                in_v, in_i, in_p = struct.unpack('<HHH', p[20:26])
+                return f'V1 DCAC AC入 {in_v}V/{in_i / 10:.1f}A/{in_p}W'
+            if cmd == 0x0E and len(p) == 44:
+                in_v, in_i, in_p, out_v, out_i = struct.unpack('<HHHHH', p[18:28])
+                return (f'PV {in_v / 10:.1f}V/{in_i / 100:.2f}A/{in_p / 10:.1f}W → '
+                        f'电池 {out_v / 10:.1f}V/{out_i / 100:.2f}A')
+            if cmd == 0x10 and len(p) in (15, 19):
+                st, err, _, _, in_v, in_i, out_p = struct.unpack('<BHHHHHH', p[:13])
+                return f'USB {DEV_STATE_CN.get(st, st)} 入 {in_v / 10:.1f}V/{in_i / 10:.1f}A 出 {out_p}W'
+            if cmd == 0x12 and len(p) == 18:
+                out_v, out_i, out_p = struct.unpack('<HHH', p[6:12])
+                return f'DC {out_v / 10:.1f}V/{out_i / 10:.1f}A/{out_p}W'
+            if cmd == 0x14 and len(p) == 41:
+                err, perm, init = struct.unpack('<HBH', p[1:6])
+                out_p, in_p = struct.unpack('<HH', p[27:31])
+                return f'整机入 {in_p}W 出 {out_p}W 错误=0x{err:04X} 许可={perm} 初始化=0x{init:04X}'
+            if cmd == 0x02 and len(p) == 2:
+                return f'对象 0x{p[0]:02X} → 状态 {p[1]}'
+            if cmd == 0x04:
+                return '模块状态 ' + ' '.join(str(b) for b in p)
+            if cmd == 0x41 and len(p) == 3:
+                return f'对象 {p[0]} → {int.from_bytes(p[1:3], "little")} W'
+            if cmd == 0x45:
+                return '校准结果 ' + p.hex().upper()
+            if cmd == 0x81:
+                return f'寻址头 {p[:3].hex().upper()} + {len(p) - 3}B 数据'
+            if cmd == 0x83 and p:
+                ok_byte = 0x01 if (self.profile.device == DEVICE_BMS and self.profile.version == 'v3') else 0x00
+                return '写入成功' if p[0] == ok_byte else f'写入失败 0x{p[0]:02X}'
+            if cmd == 0x85:
+                return '设置成功' if p == b'\x00' else '设置失败'
+            if cmd == 0x87 and len(p) == 5:
+                return f'区 {p[0]} 掩码 0x{int.from_bytes(p[1:5], "little"):08X}'
+            if cmd == 0x89:
+                return '成功' if p == b'\x00' else '失败'
+            if cmd == 0x8B:
+                return {0: '已解锁', 1: '仍锁定', 0xFE: '钥匙错误'}.get(p[0], str(p[0]))
+            if cmd == 0xB5:
+                return '日志结束' if not p else f'日志记录 #{int.from_bytes(p[:4], "little")}'
+            if cmd == 0xB7 and len(p) == 49:
+                return f'槽 {int.from_bytes(p[1:3], "little")} 结果={p[0]}'
+            if cmd == 0xB9:
+                return {0: '重置成功', 1: '重置中', 2: 'EEPROM失败', 3: '未就绪'}.get(p[0], str(p[0]))
+            if cmd == 0xC3 and len(p) == 3:
+                return f'协议 {p[0]}，总包数 {int.from_bytes(p[1:3], "little")}'
+            if cmd == 0xC4:
+                return '请求开始/重发'
+            if cmd == 0xC6:
+                return f'请求下一包，期望 SN={sn}'
+            if cmd == 0xC9 and len(p) == 4:
+                rec, total = struct.unpack('<HH', p)
+                return f'BMS 升级进度 {rec}/{total}'
+            if cmd == 0xD5 and p:
+                names = {0: '能力', 1: '摘要', 2: '任务', 3: '队列', 4: '清锁存'}
+                return f'{names.get(p[0], "健康")} {len(p)}B'
+        except Exception:
+            pass
+        return f'{len(p)} B'
 
-        # 4. DCAC 逆变详情 (0x0B -> 0x0C, 67B)
-        elif cmd == CMD_GET_DCAC_REQ:
-            payload = pack_dcac_payload(
-                dev_state=self.device.dcac_dischg_state,
-                err_code_u32=0,
-                chg_state=self.device.dcac_chg_state,
-                dischg_state=self.device.dcac_dischg_state,
-                para_state=0,
-                perm=1,
-                auto_off_cnt=0,
-                auto_off_time=0,
-                max_temp=35,
-                in_volt=self.device.ac_in_volt,
-                in_curr=self.device.ac_in_curr,
-                in_pwr=self.device.ac_in_pwr,
-                in_chg_pwr=self.device.ac_in_pwr,
-                in_freq=self.device.ac_in_freq,
-                out_volt=self.device.ac_out_volt,
-                out_curr=self.device.ac_out_curr,
-                out_pwr=self.device.ac_out_pwr,
-                out_freq=self.device.ac_out_freq,
-                para_in_max_pwr=2000,
-                para_in_pwr=0,
-                para_in_mode=0,
-                chg_pwr=self.device.dcac_chg_pwr_set,
-                max_in_pwr=2000,
-                temp_max=35,
-                temp_min=25,
-                u_state=0x0100,
-                err_dc=0,
-                err_ac=0,
-                err_grid=0,
-                err_sys=0
-            )
-            return BaikuFrame(addr=ADDR_HOST, cmd=CMD_GET_DCAC_ACK, sn=sn, payload=payload)
-
-        # 5. MPPT 光伏详情 (0x0D -> 0x0E, 44B)
-        elif cmd == CMD_GET_MPPT_REQ:
-            payload = pack_mppt_payload(
-                dev_state=self.device.mppt_state,
-                work_mode=1,
-                err_code_u32=0,
-                auto_off_time=0,
-                auto_off_cnt=0,
-                in_pwr=self.device.mppt_chg_pwr_set,
-                chg_perm=self.device.chg_perm,
-                max_temp=38,
-                in_type=2,
-                rec_err=0,
-                in_volt=self.device.pv_volt,
-                in_curr=self.device.pv_curr,
-                in_pwr_rx=self.device.pv_pwr,
-                out_volt=self.device.bat_volt,
-                out_curr=int(self.device.pv_pwr / (self.device.bat_volt or 1)),
-                out_pwr_rx=self.device.pv_pwr,
-                max_in_pwr=10000,
-                rec_max_temp=33
-            )
-            return BaikuFrame(addr=ADDR_HOST, cmd=CMD_GET_MPPT_ACK, sn=sn, payload=payload)
-
-        # 6. USB 详情 (0x0F -> 0x10, 18B)
-        elif cmd == CMD_GET_USB_REQ:
-            payload = pack_usb_payload(
-                dev_state=self.device.usb_state,
-                err_bit=self.device.usb_err_bit,
-                auto_off_time=0,
-                auto_off_cnt=0,
-                in_volt=self.device.usb_in_volt,
-                in_curr=self.device.usb_in_curr,
-                out_pwr=self.device.usb_total_pwr,
-                wc_pwr=self.device.usb_wireless_pwr,
-                pd_pwr=self.device.usb_typec_pwr,
-                max_temp=self.device.usb_temp
-            )
-            return BaikuFrame(addr=ADDR_HOST, cmd=CMD_GET_USB_ACK, sn=sn, payload=payload)
-
-        # 7. DC 12V 详情 (0x11 -> 0x12, 18B)
-        elif cmd == CMD_GET_DC_REQ:
-            payload = pack_dc_payload(
-                dev_state=self.device.dc_state,
-                err_bit=self.device.dc_err_bit,
-                in_volt=self.device.dc_in_volt,
-                in_curr=self.device.dc_in_curr,
-                out_volt=self.device.dc_out_volt,
-                out_curr=self.device.dc_out_curr,
-                out_pwr=self.device.dc_total_pwr,
-                auto_off_time=0,
-                auto_off_cnt=0,
-                max_temp=self.device.dc_temp
-            )
-            return BaikuFrame(addr=ADDR_HOST, cmd=CMD_GET_DC_ACK, sn=sn, payload=payload)
-
-        # 8. System 详情 (0x13 -> 0x14, 41B)
-        elif cmd == CMD_GET_SYS_REQ:
-            payload = pack_system_payload(
-                dev_state=self.device.sys_state,
-                err_code=self.device.sys_err_code,
-                perm=1,
-                init_flag=0x003F,
-                power_type=1,
-                mppt_set_pwr=self.device.mppt_chg_pwr_set,
-                dcac_set_pwr=self.device.dcac_chg_pwr_set,
-                auto_off_cnt=1800,
-                auto_off_time=3600,
-                sleep_cnt=0,
-                max_temp=self.device.sys_temp_max,
-                min_temp=self.device.sys_temp_min,
-                board_temp=self.device.sys_temp_board,
-                volt_max=self.device.sys_bus_volt_max * 10,
-                volt_min=self.device.sys_bus_volt_min * 10,
-                out_pwr=self.device.ac_out_pwr + self.device.usb_total_pwr + self.device.dc_total_pwr,
-                in_pwr=int(self.device.pv_pwr / 10) + self.device.ac_in_pwr
-            )
-            return BaikuFrame(addr=ADDR_HOST, cmd=CMD_GET_SYS_ACK, sn=sn, payload=payload)
-
-        # 9. 设置充电功率 (0x40 -> 0x41, 3B)
-        elif cmd == CMD_SET_CHG_PWR_REQ:
-            obj = p[0] if len(p) >= 1 else 0
-            pwr = struct.unpack('<H', p[1:3])[0] if len(p) >= 3 else 0
-            self.device.set_charging_power(obj, pwr)
-            return BaikuFrame(addr=ADDR_HOST, cmd=CMD_SET_CHG_PWR_ACK, sn=sn, payload=pack_set_pwr_ack(obj, pwr))
-
-        # 10. 电流校准 (0x44 -> 0x45, 2B)
-        elif cmd == CMD_SET_CALI_REQ:
-            return BaikuFrame(addr=ADDR_HOST, cmd=CMD_SET_CALI_ACK, sn=sn, payload=pack_cali_ack(2))
-
-        # 11. 读取版本/记忆参数 (0x80 -> 0x81, 严格对齐协议 4.11 节与固件解析)
-        elif cmd == CMD_GET_MEM_REQ:
-            mo = p[0] if len(p) >= 1 else 1
-            cat = p[1] if len(p) >= 2 else 0
-            sub = p[2] if len(p) >= 3 else 1
-            if mo == 1:
-                ver_str = f"{self.device.main_sw_ver}\r\n{self.device.main_hw_ver}\r\n"
-            else:
-                ver_str = f"{self.device.bms_sw_ver}\r\n{self.device.bms_hw_ver}\r\n"
-            return BaikuFrame(addr=ADDR_HOST, cmd=CMD_GET_MEM_ACK, sn=sn, payload=pack_mem_ack(mo, ver_str, cat, sub))
-
-        # 12. 写入记忆参数 (0x82 -> 0x83, 1B结果 0=成功)
-        elif cmd == CMD_WRITE_MEM_REQ:
-            if len(p) > 0:
-                copy_len = min(len(p), len(self.device.mem_params))
-                self.device.mem_params[:copy_len] = p[:copy_len]
-            return BaikuFrame(addr=ADDR_HOST, cmd=CMD_WRITE_MEM_ACK, sn=sn, payload=pack_write_mem_ack(0))
-
-        # 13. 设置调试打印掩码 (0x84 -> 0x85, 1B结果 0=成功)
-        elif cmd == CMD_SET_PRINT_REQ:
-            if len(p) >= 5:
-                self.device.print_log_mask = struct.unpack('<I', p[1:5])[0]
-            return BaikuFrame(addr=ADDR_HOST, cmd=CMD_SET_PRINT_ACK, sn=sn, payload=pack_set_print_ack(0))
-
-        # 14. 获取调试打印掩码 (0x86 -> 0x87, 5B: 1B区域 + 4B掩码)
-        elif cmd == CMD_GET_PRINT_REQ:
-            area = p[0] if len(p) >= 1 else 0
-            return BaikuFrame(addr=ADDR_HOST, cmd=CMD_GET_PRINT_ACK, sn=sn, payload=pack_get_print_ack(area, self.device.print_log_mask))
-
-        # 15. 系统设置/OTA触发 (0x88 -> 0x89, 严格按协议 4.15 节: 1B结果 0=成功)
-        elif cmd == CMD_SYS_SET_REQ:
-            obj = p[0] if len(p) >= 1 else 0
-            cmd_val = struct.unpack('<I', p[1:5])[0] if len(p) >= 5 else 0
-            if cmd_val == 0xAAAAAAAA:
-                self.device.ota_active = True
-                self.device.ota_target_obj = obj
-                self.device.sys_state = DEV_STATE_OTA
-            return BaikuFrame(addr=ADDR_HOST, cmd=CMD_SYS_SET_ACK, sn=sn, payload=pack_sys_set_ack(0))
-
-        # 16. 设置升级协议与总包数协商 (0xC2 -> 0xC3)
-        elif cmd == CMD_SET_OTA_PROTO_REQ:
-            proto_type = p[0] if len(p) >= 1 else 0x02
-            total_packs = struct.unpack('<H', p[1:3])[0] if len(p) >= 3 else 0
-            self.device.ota_total_packs = total_packs
-            self.device.ota_received_packs = 0
-            self.device.ota_received_bytes = 0
-            self.device.ota_active = True
-            return BaikuFrame(addr=ADDR_HOST, cmd=CMD_SET_OTA_PROTO_ACK, sn=sn, payload=pack_ota_proto_ack(proto_type, total_packs))
-
-        # 17. 固件数据分片推送 (0xC5 -> 0xC6 请求下一包 ACK)
-        elif cmd == CMD_OTA_DATA:
-            self.device.ota_received_packs += 1
-            self.device.ota_received_bytes += len(p)
-            return BaikuFrame(addr=ADDR_HOST, cmd=CMD_OTA_ACK_NEXT, sn=sn, payload=pack_ota_flow_ack())
-
-        # 18. 固件传输结束 (0xC7 -> ACK)
-        elif cmd == CMD_OTA_EOT:
-            self.device.ota_active = False
-            self.device.sys_state = DEV_STATE_WORK
-            return BaikuFrame(addr=ADDR_HOST, cmd=CMD_OTA_ACK_NEXT, sn=sn, payload=pack_ota_flow_ack())
-
-        # 19. 取消升级中止传输 (0xC8)
-        elif cmd == CMD_OTA_CANCEL:
-            self.device.ota_active = False
-            self.device.sys_state = DEV_STATE_WORK
-            return BaikuFrame(addr=ADDR_HOST, cmd=CMD_OTA_CANCEL, sn=sn, payload=pack_ota_flow_ack())
-
+    def _summarize_bms(self, cmd: int, p: bytes):
+        try:
+            if cmd == 0x08 and len(p) == 20:
+                volt, curr = struct.unpack('<Hh', p[2:6])
+                return f'V1 概览 {volt / 100:.2f}V {curr / 100:+.2f}A SOC={p[15]}% 并机={p[1]}'
+            if cmd == 0x08 and len(p) == 21:
+                volt, curr = struct.unpack('<Hh', p[2:6])
+                soc = p[15]
+                return (f'{volt / 100:.2f}V {curr / 100:+.2f}A SOC={soc}% '
+                        f'充/放许可={p[13]}/{p[14]} 容量={struct.unpack("<f", p[16:20])[0] / 10:.1f}Ah')
+            if cmd == 0x08 and len(p) in (37, 137):
+                soc, curr = struct.unpack('<Hh', p[1:5])
+                return f'类型 0x{p[0]:02X} SOC={soc}% 总流={curr / 100:+.2f}A 在线={p[13]}'
+            if cmd == 0x0A and len(p) == 66:
+                work, perm = p[1], p[8]
+                volt, curr = struct.unpack('<Hh', p[13:17])
+                soc = int.from_bytes(p[21:23], 'little')
+                return (f'V1 {volt / 100:.2f}V {curr / 100:+.2f}A SOC={soc}% '
+                        f'工作={work} 许可=0x{perm:02X} 通道={p[0]}')
+            if cmd == 0x0A and len(p) == 65 and self.profile.version == 'v2':
+                work, perm = p[0], p[5]
+                volt, curr = struct.unpack('<Hh', p[10:14])
+                soc = int.from_bytes(p[18:20], 'little')
+                return (f'V2 {volt / 100:.2f}V {curr / 100:+.2f}A SOC={soc}% '
+                        f'工作={work} 许可=0x{perm:02X}')
+            if cmd == 0x0A and len(p) == 65:
+                work, err, perm = struct.unpack('<BIB', p[:6])
+                volt, curr = struct.unpack('<Hh', p[10:14])
+                soc = int.from_bytes(p[18:20], 'little')
+                return (f'V1 工作={work} {volt / 100:.2f}V {curr / 100:+.2f}A SOC={soc}% '
+                        f'许可={perm} 错误=0x{err:08X}')
+            if cmd == 0x0A and len(p) == 56:
+                work, bat, perm = struct.unpack('<BBB', p[1:4])
+                err, = struct.unpack('<I', p[4:8])
+                volt, curr = struct.unpack('<Hh', p[8:12])
+                soc = int.from_bytes(p[24:26], 'little')
+                return (f'V2 工作={work} 电池={bat} {volt / 100:.2f}V {curr / 100:+.2f}A '
+                        f'SOC={soc}% 许可={perm} 错误=0x{err:08X}')
+            if cmd == 0x0E and len(p) == 26:
+                in_v, in_i, in_p = struct.unpack('<3h', p[:6])
+                return f'V1 内置MPPT {in_v / 100:.2f}V/{in_i / 100:.2f}A/{in_p}W'
+            if cmd == 0x41 and len(p) == 2:
+                return f'充电功率 {int.from_bytes(p, "little")} W'
+            if cmd == 0x0E and len(p) == 29:
+                in_v, in_i, in_p = struct.unpack('<HHH', p[3:9])
+                return f'内置MPPT {in_v / 10:.1f}V/{in_i / 100:.2f}A/{in_p / 10:.1f}W'
+            if cmd == 0x14 and len(p) == 47:
+                return f'V1 系统 初始化=0x{int.from_bytes(p[20:22], "little"):04X} 状态={p[25]}'
+            if cmd == 0x14 and len(p) == 32:
+                return (f'V1 S 系统 初始化=0x{int.from_bytes(p[16:18], "little"):04X} '
+                        f'状态={p[21]}')
+            if cmd == 0x14 and len(p) == 52:
+                err, perm, init = struct.unpack('<HBH', p[1:6])
+                return f'系统错误=0x{err:04X} 许可=0x{perm:02X} 初始化=0x{init:04X}'
+            if cmd == 0x18 and len(p) == 21 and self.profile.version == 'v1':
+                return f'V1 S 并机 工作={p[0]} 目标ID={p[9]} 设备状态={p[10]}'
+            if cmd == 0x18 and len(p) == 17:
+                return f'V2 S 并机 设备状态={p[0]} 工作={p[1]} 目标ID={p[2]}'
+            if cmd == 0x18 and len(p) >= 24 and self.profile.version == 'v1':
+                return f'V1 并机 状态={p[0]} 模式={p[1]} 在线={p[10]}'
+            if cmd == 0x18 and len(p) >= 19:
+                return f'并机 状态={p[0]} 工作={p[1]} 模式={p[2]} 在线={p[4]}'
+            if cmd == 0x1A and len(p) == 37:
+                return f'记录 状态=0x{p[0]:02X} SOC={p[13]}% 电压={int.from_bytes(p[15:17], "little") / 100:.2f}V'
+            if cmd == 0x1C and len(p) == 52:
+                return (f'V1 AFE 总压={int.from_bytes(p[0:2], "little") / 100:.2f}V '
+                        f'总流={struct.unpack("<h", p[2:4])[0] / 100:+.2f}A')
+            if cmd == 0x1C and len(p) == 57:
+                return (f'AFE 状态=0x{p[0]:02X} 错误=0x{int.from_bytes(p[1:3], "little"):04X} '
+                        f'总压={int.from_bytes(p[5:7], "little") / 100:.2f}V')
+            if cmd == 0x1E and len(p) == 78:
+                return f'AFE 寄存器镜像 均衡=0x{int.from_bytes(p[27:29], "little"):04X}'
+            if cmd == 0xB1 and len(p) in (17, 27):
+                return f'测试参数 {len(p)}B 系统错误=0x{int.from_bytes(p[10:12], "little"):04X}'
+            if cmd == 0xD1 and len(p) == 4:
+                return f'SOX 操作 0x{p[0]:02X} 结果={p[1] if p[1] < 128 else p[1] - 256} 信息=0x{int.from_bytes(p[2:4], "little"):04X}'
+            if cmd == 0xD3 and len(p) == 4:
+                return f'HPPC 操作 0x{p[0]:02X} 结果={p[1] if p[1] < 128 else p[1] - 256} 状态=0x{int.from_bytes(p[2:4], "little"):04X}'
+            if cmd == 0xD5 and p:
+                return f'健康 子命令 0x{p[0]:02X} {len(p)}B'
+            if cmd == 0xD7:
+                return f'均衡 子命令 0x{p[0]:02X} {len(p)}B'
+            if cmd == 0xD8 and len(p) >= 16:
+                return f'SOX 遥测 类型=0x{p[1]:02X} 序号={int.from_bytes(p[4:6], "little")}'
+        except Exception:
+            return None
         return None
 
-    def _summarize_req(self, frame: BaikuFrame) -> str:
-        cmd = frame.cmd
-        p = frame.payload
-        if cmd == CMD_GET_OVERVIEW_REQ:
-            return "请求主机运行概览 (Page 1/18)"
-        elif cmd == CMD_CTRL_SWITCH_REQ:
-            obj_names = ["系统总开关", "USB模块", "LED照明", "DCAC放电", "DC 12V", "DCAC充电"]
-            obj = p[0] if len(p) >= 1 else 0
-            act = p[1] if len(p) >= 2 else 0
-            name = obj_names[obj] if obj < len(obj_names) else f"对象{obj}"
-            act_str = "翻转" if act == 0xFF else ("开启" if act == 1 else "关闭")
-            return f"控制 [{name}] -> {act_str}"
-        elif cmd == CMD_SET_CHG_PWR_REQ:
-            obj = p[0] if len(p) >= 1 else 0
-            pwr = struct.unpack('<H', p[1:3])[0] if len(p) >= 3 else 0
-            target = "MPPT" if obj == 0 else "DCAC"
-            return f"设定 [{target}] 最大充电功率: {pwr} W"
-        elif cmd == CMD_SET_CALI_REQ:
-            return "触发主回路电流零点校准 (Page 19)"
-        elif cmd == CMD_GET_MEM_REQ:
-            mo = p[0] if len(p) >= 1 else 1
-            return f"读取模块 {mo} (1=主控/2=BMS) 软硬件版本号 (Page 17)"
-        elif cmd == CMD_WRITE_MEM_REQ:
-            return f"写入记忆参数: {len(p)} 字节"
-        elif cmd == CMD_SET_PRINT_REQ:
-            mask = struct.unpack('<I', p[1:5])[0] if len(p) >= 5 else 0
-            return f"设置 Print 掩码: 0x{mask:08X}"
-        elif cmd == CMD_GET_PRINT_REQ:
-            return f"读取 Print 调试打印掩码"
-        elif cmd == CMD_SYS_SET_REQ:
-            obj = p[0] if len(p) >= 1 else 0
-            cmd_val = struct.unpack('<I', p[1:5])[0] if len(p) >= 5 else 0
-            if cmd_val == 0xAAAAAAAA:
-                return f"OTA请求: 触发对象 {obj} 进入升级模式"
-            return f"系统设置: 对象 {obj}, 指令 0x{cmd_val:08X}"
-        elif cmd == CMD_SET_OTA_PROTO_REQ:
-            proto_type = p[0] if len(p) >= 1 else 0x02
-            total_packs = struct.unpack('<H', p[1:3])[0] if len(p) >= 3 else 0
-            return f"OTA握手: 协议类型 0x{proto_type:02X}, 总包数 {total_packs}"
-        elif cmd == CMD_OTA_DATA:
-            return f"OTA接收固件包: SN={frame.sn}, 载荷 {len(p)} B"
-        elif cmd == CMD_OTA_EOT:
-            return "OTA升级固件下发完成 (EOT)"
-        elif cmd == CMD_OTA_CANCEL:
-            return "OTA升级已取消 (CAN)"
-        return f"载荷 {len(p)} 字节"
-
-    def _summarize_resp(self, frame: BaikuFrame) -> str:
-        cmd = frame.cmd
-        p = frame.payload
-
+    def _summarize_mppt(self, cmd: int, p: bytes):
         try:
-            if cmd == CMD_GET_OVERVIEW_ACK and len(p) >= 14:
-                sys_st, v, i, chg, dsg, usb, led, dcac_dis, dc, dcac_chg, mppt, soc = struct.unpack('<BHhBBBBBBBBB', p[:14])
-                return (
-                    f"总压={v/100:.2f}V | 总流={i/100:+.2f}A | SOC={soc}% | 充/放许可={chg}/{dsg} | "
-                    f"状态:[USB:{usb}, 照明:{led}, 逆变放:{dcac_dis}, DC:{dc}, 交流充:{dcac_chg}, 光伏:{mppt}]"
-                )
+            if cmd == 0x08 and len(p) == 20:
+                volt, curr = struct.unpack('<Hh', p[2:6])
+                soc = p[15]
+                return (f'{volt / 100:.2f}V {curr / 100:+.2f}A SOC={soc}% '
+                        f'剩余/满电={int.from_bytes(p[16:18], "little") / 10:.1f}/'
+                        f'{int.from_bytes(p[18:20], "little") / 10:.1f}Ah')
+            if cmd == 0x0A and len(p) == 64:
+                volt, curr = struct.unpack('<Hh', p[13:17])
+                soc = int.from_bytes(p[21:23], "little")
+                return (f'电池 {volt / 100:.2f}V {curr / 100:+.2f}A SOC={soc}% '
+                        f'循环={int.from_bytes(p[32:34], "little")} 通道={p[0]}')
+            if cmd == 0x0E and len(p) == 26:
+                in_v, in_i, in_p, out_v, out_i, out_p = struct.unpack('<6h', p[:12])
+                return (f'PV {in_v / 100:.2f}V/{in_i / 100:.2f}A/{in_p}W → '
+                        f'{out_v / 100:.2f}V/{out_i / 100:.2f}A/{out_p}W '
+                        f'PCB={struct.unpack("<h", p[12:14])[0]}℃')
+            if cmd == 0x14 and len(p) == 51:
+                out_p, in_p = struct.unpack('<HH', p[14:18])
+                return f'整机入 {in_p}W 出 {out_p}W 状态={p[25]}'
+            if cmd == 0x41 and len(p) == 2:
+                return f'充电功率 {int.from_bytes(p, "little")} W'
+            if cmd == 0x81 and len(p) == 111:
+                ver = p[1:33].split(b'\x00')[0].decode('ascii', 'ignore')
+                return f'版本 {ver}'
+            if cmd == 0x8D and len(p) == 48:
+                return f'保护参数 48B 过压={int.from_bytes(p[0:2], "little")}mV'
+            if cmd == 0xB1 and len(p) == 25:
+                return (f'测试参数 温度={struct.unpack("<h", p[0:2])[0]}~'
+                        f'{struct.unpack("<h", p[2:4])[0]}℃ 单体='
+                        f'{int.from_bytes(p[4:6], "little")}~{int.from_bytes(p[6:8], "little")}mV')
+            if cmd == 0xEE and len(p) == 16:
+                return '绘图 ' + '/'.join(f'{v:.2f}' for v in struct.unpack('<4f', p))
+        except Exception:
+            return None
+        return None
 
-            elif cmd == CMD_GET_BMS_ACK and len(p) >= 55:
-                # 解析 BMS 前 55 字节主要字段
-                dev_st, err64, work_st, perm, auto_cnt, auto_t, tmax, tmin = struct.unpack('<BQBBHHhh', p[:19])
-                (total_soc, total_curr, chg_full_min, dsg_empty_min, max_chg, max_dsg,
-                 online_n, master_n, state16, h_soc, h_volt, h_curr, calc_cap, cycle,
-                 htmax, htmin, btmax, err32) = struct.unpack('<HhHHHHBBHHHhHHhhhI', p[19:55])
-                return (
-                    f"总SOC={total_soc}% | 总流={total_curr/100:+.2f}A | 充满/放空={chg_full_min}/{dsg_empty_min}分 | "
-                    f"功率限额(充/放)={max_chg}W/{max_dsg}W | 单机={h_volt/100:.2f}V / {h_soc}% / {calc_cap/10:.1f}Ah / 循环{cycle}次 | "
-                    f"温度={htmin}~{htmax}℃ (板载{btmax}℃) | 错误码=0x{err32:08X}"
-                )
-
-            elif cmd == CMD_GET_DCAC_ACK and len(p) >= 57:
-                # 解析 DCAC 前 57 字节主要字段
-                dev_st, err32, chg_st, dis_st, para_st, perm, auto_cnt, auto_t, tmax = struct.unpack('<BIBBBBHHh', p[:15])
-                (in_v, in_i, in_p, in_chg_p, in_f, out_v, out_i, out_p, out_f,
-                 para_max, para_p, para_m, chg_p, max_in_p, temp_max, temp_min, u_st,
-                 err_dc, err_ac, err_grid, err_sys) = struct.unpack('<HHHHHHHHHHHHHhHhhHHHH', p[15:57])
-                return (
-                    f"AC输入={in_v/10:.1f}V/{in_i/10:.1f}A/{in_p}W/{in_f/10:.1f}Hz | "
-                    f"AC输出={out_v/10:.1f}V/{out_i/10:.1f}A/{out_p}W/{out_f/10:.1f}Hz | "
-                    f"当前充电={chg_p}W | 最高温={temp_max}℃ | 工作状态=0x{u_st:04X}"
-                )
-
-            elif cmd == CMD_GET_MPPT_REQ or (cmd == CMD_GET_MPPT_ACK and len(p) >= 34):
-                dev_st, work_m, err32, auto_t, auto_cnt, in_p, chg_perm, tmax = struct.unpack('<BBIHHHBh', p[:15])
-                in_type, rec_err, in_v, in_i, in_p_rx, out_v, out_i, out_p_rx, max_in_p, rec_tmax = struct.unpack('<BHHHHHHHHh', p[15:34])
-                return (
-                    f"PV输入={in_v/10:.1f}V/{in_i/100:.2f}A/{in_p_rx/10:.1f}W | "
-                    f"电池输出={out_v/10:.1f}V/{out_i/100:.2f}A/{out_p_rx/10:.1f}W | "
-                    f"工作模式={work_m}(PV) | 最高温={tmax}℃"
-                )
-
-            elif cmd == CMD_GET_USB_ACK and len(p) >= 18:
-                dev_st, err, auto_t, auto_cnt, in_v, in_i, out_p, wc_p, pd_p, tmax = struct.unpack('<BBHHHHHHHh', p[:18])
-                return f"输出总功率={out_p}W | Type-C/PD={pd_p}W | 无线充={wc_p}W | 输入={in_v/10:.1f}V/{in_i/10:.1f}A | 最高温={tmax}℃"
-
-            elif cmd == CMD_GET_DC_ACK and len(p) >= 18:
-                dev_st, err, in_v, in_i, out_v, out_i, out_p, auto_t, auto_cnt, tmax = struct.unpack('<BBHHHHHHHh', p[:18])
-                return f"输出={out_v/10:.1f}V/{out_i/10:.1f}A/{out_p}W | 输入={in_v/10:.1f}V/{in_i/10:.1f}A | 最高温={tmax}℃"
-
-            elif cmd == CMD_GET_SYS_ACK and len(p) >= 31:
-                (dev_st, err, perm, init, pwr_type, mppt_set, dcac_set, auto_cnt, auto_t, sleep_cnt,
-                 tmax, tmin, board_t, vmax, vmin, out_p, in_p) = struct.unpack('<BHBHB HHHHH hhh HHHH', p[:31])
-                return (
-                    f"整机输入={in_p}W | 整机输出={out_p}W | 母线极值={vmin/10:.1f}V~{vmax/10:.1f}V | "
-                    f"最高温={tmax}℃ (板载{board_t}℃) | 设定功率(MPPT/DCAC)={mppt_set}W/{dcac_set}W | 系统错误=0x{err:04X}"
-                )
-
-            elif cmd == CMD_CTRL_SWITCH_ACK and len(p) >= 2:
-                obj_names = ["系统总开关", "USB模块", "LED照明", "DCAC放电", "DC 12V", "DCAC充电"]
-                obj = p[0]
-                st = p[1]
-                name = obj_names[obj] if obj < len(obj_names) else f"对象{obj}"
-                res_str = "成功开启" if st == 1 else "成功关闭"
-                return f"开关应答: [{name}] -> {res_str}"
-
-            elif cmd == CMD_SET_CHG_PWR_ACK and len(p) >= 3:
-                obj = p[0]
-                pwr = struct.unpack('<H', p[1:3])[0]
-                name = "MPPT" if obj == 0 else "DCAC"
-                return f"功率应答: [{name}] 生效充电功率 = {pwr} W"
-
-            elif cmd == CMD_SET_CALI_ACK and len(p) >= 2:
-                adc_val = struct.unpack('<H', p[:2])[0]
-                return f"电流校准应答: 基准 ADC = {adc_val} (校准成功)"
-
-            elif cmd == CMD_GET_MEM_ACK and len(p) >= 3:
-                mo = p[0]
-                cat = p[1]
-                sub = p[2]
-                name = "主控" if mo == 1 else "BMS"
-                str_data = p[3:].decode('ascii', errors='ignore').replace('\r\n', ' | ').strip()
-                return f"版本应答: [{name}] 大类={cat}, 子项={sub} -> {str_data}"
-
-            elif cmd == CMD_WRITE_MEM_ACK:
-                return "记忆参数写入应答: 成功 (0x00)"
-
-            elif cmd == CMD_SET_PRINT_ACK:
-                return "Print 掩码配置应答: 成功 (0x00)"
-
-            elif cmd == CMD_GET_PRINT_ACK and len(p) >= 5:
-                mask = struct.unpack('<I', p[1:5])[0]
-                return f"当前生效 Print 打印掩码: 0x{mask:08X}"
-
-            elif cmd == CMD_SYS_SET_ACK:
-                return "系统设置/OTA模式触发应答: 成功 (0x00)"
-
-            elif cmd == CMD_SET_OTA_PROTO_ACK and len(p) >= 3:
-                proto_type = p[0]
-                total_packs = struct.unpack('<H', p[1:3])[0]
-                return f"OTA协议握手确认: 协议 0x{proto_type:02X}, 总包数 {total_packs}"
-
-            elif cmd == CMD_OTA_ACK_NEXT:
-                return "OTA当前包校验通过，请求发送下一包 (ACK 0xC6)"
-
-            elif cmd == CMD_OTA_CANCEL:
-                return "OTA升级已终止确认 (0xC8)"
-
-        except Exception as e:
-            return f"应答解析异常: {e}"
-
-        return f"已应答 ({len(frame.payload)} 字节)"
+    # ------------------------------------------------------------------
+    def snapshot(self) -> Dict[str, object]:
+        with self.lock:
+            return {
+                'profile': self.profile.describe(),
+                'supported': self.supported,
+                'cmd_stats': dict(self.cmd_stats),
+                'resync': self.decoder.resync_count,
+                'log_used': self.log.used_slots(),
+                'ota': self.ota.progress(),
+            }
